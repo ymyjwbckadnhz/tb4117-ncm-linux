@@ -264,7 +264,98 @@ static int jpeg_mem_to_rgb565(const uint8_t *jpg, size_t len, uint8_t *out, int 
 #define VID_W 320
 #define VID_H 240
 
-static struct avi_reader vid_reader;
+/* ---------------- generic video source ----------------
+ * The player and the thumbnails used to parse our own AVI container. Recordings
+ * are MP4 now, so both formats go through libavformat instead.
+ */
+struct vid_src {
+    AVFormatContext *fmt;
+    AVCodecContext *dec;
+    struct SwsContext *sws;
+    AVPacket *pkt;
+    AVFrame *frm;
+    int vi;
+    int ow, oh;
+    int eof;
+};
+
+static void vs_close(struct vid_src *v)
+{
+    if (v->pkt) av_packet_free(&v->pkt);
+    if (v->frm) av_frame_free(&v->frm);
+    if (v->sws) { sws_freeContext(v->sws); v->sws = NULL; }
+    if (v->dec) avcodec_free_context(&v->dec);
+    if (v->fmt) avformat_close_input(&v->fmt);
+    memset(v, 0, sizeof(*v));
+    v->vi = -1;
+}
+
+static int vs_open(struct vid_src *v, const char *path, int ow, int oh)
+{
+    memset(v, 0, sizeof(*v));
+    v->vi = -1;
+    v->ow = ow;
+    v->oh = oh;
+
+    if (avformat_open_input(&v->fmt, path, NULL, NULL) < 0) { vs_close(v); return -1; }
+    if (avformat_find_stream_info(v->fmt, NULL) < 0) { vs_close(v); return -1; }
+
+    v->vi = av_find_best_stream(v->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+    if (v->vi < 0) { vs_close(v); return -1; }
+
+    AVCodecParameters *par = v->fmt->streams[v->vi]->codecpar;
+    const AVCodec *codec = avcodec_find_decoder(par->codec_id);
+    if (!codec) { vs_close(v); return -1; }
+
+    v->dec = avcodec_alloc_context3(codec);
+    if (!v->dec) { vs_close(v); return -1; }
+    if (avcodec_parameters_to_context(v->dec, par) < 0) { vs_close(v); return -1; }
+    if (avcodec_open2(v->dec, codec, NULL) < 0) { vs_close(v); return -1; }
+
+    v->sws = sws_getContext(v->dec->width, v->dec->height, v->dec->pix_fmt,
+                            ow, oh, AV_PIX_FMT_RGB565LE, SWS_BILINEAR, NULL, NULL, NULL);
+    if (!v->sws) { vs_close(v); return -1; }
+
+    v->pkt = av_packet_alloc();
+    v->frm = av_frame_alloc();
+    if (!v->pkt || !v->frm) { vs_close(v); return -1; }
+    return 0;
+}
+
+/* next decoded frame scaled to ow x oh RGB565; 0 = ok, -1 = end of file */
+static int vs_next(struct vid_src *v, uint8_t *rgb565)
+{
+    if (!v->fmt || v->eof) return -1;
+
+    while (av_read_frame(v->fmt, v->pkt) >= 0) {
+        if (v->pkt->stream_index != v->vi) { av_packet_unref(v->pkt); continue; }
+
+        int sent = avcodec_send_packet(v->dec, v->pkt);
+        av_packet_unref(v->pkt);
+        if (sent < 0) continue;
+
+        while (avcodec_receive_frame(v->dec, v->frm) == 0) {
+            uint8_t *dst[4] = { rgb565, NULL, NULL, NULL };
+            int ds[4] = { v->ow * 2, 0, 0, 0 };
+            sws_scale(v->sws, (const uint8_t * const *)v->frm->data, v->frm->linesize,
+                      0, v->frm->height, dst, ds);
+            av_frame_unref(v->frm);
+            return 0;
+        }
+    }
+    v->eof = 1;
+    return -1;
+}
+
+static void vs_rewind(struct vid_src *v)
+{
+    if (!v->fmt || v->vi < 0) return;
+    if (av_seek_frame(v->fmt, v->vi, 0, AVSEEK_FLAG_BACKWARD) < 0) return;
+    avcodec_flush_buffers(v->dec);
+    v->eof = 0;
+}
+
+static struct vid_src vid_src;
 static volatile int vid_playing = 0;
 static volatile int vid_stop = 0;
 static volatile int vid_ready = 0;
@@ -277,31 +368,23 @@ static lv_obj_t *preview_play;
 static void *video_preview_thread(void *arg)
 {
     (void)arg;
-    uint8_t *jpg = NULL;
-    size_t n = 0;
 
     while (!vid_stop) {
         if (!vid_playing) {
             usleep(50 * 1000);
             continue;
         }
-        if (avi_next_jpeg(&vid_reader, &jpg, &n) != 0) {
-            avi_rewind(&vid_reader);
-            if (avi_next_jpeg(&vid_reader, &jpg, &n) != 0) {
+        if (vs_next(&vid_src, vid_tmp) != 0) {
+            vs_rewind(&vid_src);
+            if (vs_next(&vid_src, vid_tmp) != 0) {
                 vid_playing = 0;
                 continue;
             }
         }
-        int w = 0, h = 0;
-        if (jpeg_mem_to_rgb565(jpg, n, vid_tmp, &w, &h) == 0 &&
-            w == VID_W && h == VID_H) {
-            pthread_mutex_lock(&lock);
-            memcpy(vid_show, vid_tmp, sizeof(vid_show));
-            vid_ready = 1;
-            pthread_mutex_unlock(&lock);
-        }
-        free(jpg);
-        jpg = NULL;
+        pthread_mutex_lock(&lock);
+        memcpy(vid_show, vid_tmp, sizeof(vid_show));
+        vid_ready = 1;
+        pthread_mutex_unlock(&lock);
         usleep(40 * 1000);          /* ~25 fps */
     }
     return NULL;
@@ -315,7 +398,7 @@ static void video_preview_stop(void)
         pthread_join(vid_tid, NULL);
         vid_thread_live = 0;
     }
-    avi_close_reader(&vid_reader);
+    vs_close(&vid_src);
     vid_ready = 0;
 }
 
@@ -888,6 +971,155 @@ static const uint8_t *record_frame_bytes(const uint8_t *jpg, int len, int *out_l
     return rec_ov_jpg;
 }
 
+/* ---------------- MP4 (H.264) recorder ----------------
+ * AVI+MJPEG needed no encoding, but phones will not play it. x264 ultrafast
+ * costs about 2ms per frame here, so real H.264 is affordable. The file is a
+ * fragmented MP4 so a power cut mid-recording still leaves something playable.
+ */
+struct mp4_rec {
+    AVFormatContext *fmt;
+    AVCodecContext *enc;
+    struct SwsContext *sws;
+    AVFrame *yuv;
+    AVPacket *pkt;
+    int64_t pts;
+    int w, h, fps;
+    int open;
+};
+static struct mp4_rec g_mp4;
+static pthread_mutex_t mp4_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t rec_rgb[VIEW_W * VIEW_H * 2];
+
+static void mp4_teardown(void)
+{
+    if (g_mp4.pkt) av_packet_free(&g_mp4.pkt);
+    if (g_mp4.yuv) av_frame_free(&g_mp4.yuv);
+    if (g_mp4.sws) { sws_freeContext(g_mp4.sws); g_mp4.sws = NULL; }
+    if (g_mp4.enc) avcodec_free_context(&g_mp4.enc);
+    if (g_mp4.fmt) {
+        if (g_mp4.fmt->pb) avio_closep(&g_mp4.fmt->pb);
+        avformat_free_context(g_mp4.fmt);
+        g_mp4.fmt = NULL;
+    }
+    memset(&g_mp4, 0, sizeof(g_mp4));
+}
+
+static int mp4_start(const char *path, int w, int h, int fps)
+{
+    memset(&g_mp4, 0, sizeof(g_mp4));
+
+    if (avformat_alloc_output_context2(&g_mp4.fmt, NULL, "mp4", path) < 0 || !g_mp4.fmt)
+        goto fail;
+
+    const AVCodec *codec = avcodec_find_encoder_by_name("libx264");
+    if (!codec) codec = avcodec_find_encoder(AV_CODEC_ID_H264);
+    if (!codec) goto fail;
+
+    g_mp4.enc = avcodec_alloc_context3(codec);
+    if (!g_mp4.enc) goto fail;
+    g_mp4.enc->width = w;
+    g_mp4.enc->height = h;
+    g_mp4.enc->time_base = (AVRational){ 1, fps };
+    g_mp4.enc->framerate = (AVRational){ fps, 1 };
+    g_mp4.enc->pix_fmt = AV_PIX_FMT_YUV420P;
+    g_mp4.enc->gop_size = fps;
+    g_mp4.enc->max_b_frames = 0;
+    g_mp4.enc->bit_rate = 1500000;
+    /* MP4 stores SPS/PPS in the avcC box, so the encoder must put them in
+     * extradata instead of repeating them in every frame. */
+    g_mp4.enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    av_opt_set(g_mp4.enc->priv_data, "preset", "ultrafast", 0);
+    av_opt_set(g_mp4.enc->priv_data, "tune", "zerolatency", 0);
+
+    if (avcodec_open2(g_mp4.enc, codec, NULL) < 0) goto fail;
+
+    AVStream *st = avformat_new_stream(g_mp4.fmt, NULL);
+    if (!st) goto fail;
+    st->time_base = (AVRational){ 1, fps };
+    if (avcodec_parameters_from_context(st->codecpar, g_mp4.enc) < 0) goto fail;
+
+    g_mp4.sws = sws_getContext(w, h, AV_PIX_FMT_RGB565LE, w, h, AV_PIX_FMT_YUV420P,
+                               SWS_BILINEAR, NULL, NULL, NULL);
+    if (!g_mp4.sws) goto fail;
+
+    g_mp4.yuv = av_frame_alloc();
+    if (!g_mp4.yuv) goto fail;
+    g_mp4.yuv->format = AV_PIX_FMT_YUV420P;
+    g_mp4.yuv->width = w;
+    g_mp4.yuv->height = h;
+    if (av_frame_get_buffer(g_mp4.yuv, 0) < 0) goto fail;
+
+    g_mp4.pkt = av_packet_alloc();
+    if (!g_mp4.pkt) goto fail;
+
+    if (!(g_mp4.fmt->oformat->flags & AVFMT_NOFILE)) {
+        if (avio_open(&g_mp4.fmt->pb, path, AVIO_FLAG_WRITE) < 0) goto fail;
+    }
+
+    AVDictionary *opts = NULL;
+    av_dict_set(&opts, "movflags", "frag_keyframe+empty_moov+default_base_moof", 0);
+    int rc = avformat_write_header(g_mp4.fmt, &opts);
+    av_dict_free(&opts);
+    if (rc < 0) goto fail;
+
+    g_mp4.w = w;
+    g_mp4.h = h;
+    g_mp4.fps = fps;
+    g_mp4.pts = 0;
+    g_mp4.open = 1;
+    printf("mp4: %s %dx%d @%dfps %s\n", path, w, h, fps, codec->name);
+    fflush(stdout);
+    return 0;
+
+fail:
+    printf("mp4: open failed (%s)\n", path);
+    fflush(stdout);
+    mp4_teardown();
+    return -1;
+}
+
+static void mp4_frame(const uint8_t *rgb565)
+{
+    if (!g_mp4.open) return;
+
+    const uint8_t *src[4] = { rgb565, NULL, NULL, NULL };
+    int stride[4] = { g_mp4.w * 2, 0, 0, 0 };
+    sws_scale(g_mp4.sws, src, stride, 0, g_mp4.h, g_mp4.yuv->data, g_mp4.yuv->linesize);
+    g_mp4.yuv->pts = g_mp4.pts++;
+
+    if (avcodec_send_frame(g_mp4.enc, g_mp4.yuv) < 0) return;
+
+    AVStream *st = g_mp4.fmt->streams[0];
+    while (avcodec_receive_packet(g_mp4.enc, g_mp4.pkt) == 0) {
+        av_packet_rescale_ts(g_mp4.pkt, g_mp4.enc->time_base, st->time_base);
+        g_mp4.pkt->stream_index = st->index;
+        av_interleaved_write_frame(g_mp4.fmt, g_mp4.pkt);
+        av_packet_unref(g_mp4.pkt);
+    }
+}
+
+static void mp4_stop(void)
+{
+    if (!g_mp4.open) return;
+    g_mp4.open = 0;
+
+    int64_t frames = g_mp4.pts;
+    avcodec_send_frame(g_mp4.enc, NULL);
+
+    AVStream *st = g_mp4.fmt->streams[0];
+    while (avcodec_receive_packet(g_mp4.enc, g_mp4.pkt) == 0) {
+        av_packet_rescale_ts(g_mp4.pkt, g_mp4.enc->time_base, st->time_base);
+        g_mp4.pkt->stream_index = st->index;
+        av_interleaved_write_frame(g_mp4.fmt, g_mp4.pkt);
+        av_packet_unref(g_mp4.pkt);
+    }
+    av_write_trailer(g_mp4.fmt);
+    mp4_teardown();
+
+    printf("mp4: closed, %lld frames\n", (long long)frames);
+    fflush(stdout);
+}
+
 static void *video_thread(void *arg)
 {
     (void)arg;
@@ -941,17 +1173,6 @@ static void *video_thread(void *arg)
             pthread_mutex_unlock(&raw_lock);
         }
 
-        if (recording) {
-            pthread_mutex_lock(&avi_lock);
-            if (g_avi) {
-                int rl = pkt->size;
-                const uint8_t *rb = record_frame_bytes(pkt->data, pkt->size, &rl);
-                avi_frame_unlocked(g_avi, rb, rl);
-                rec_frames++;
-            }
-            pthread_mutex_unlock(&avi_lock);
-        }
-
         if (avcodec_send_packet(g_dec, pkt) == 0) {
             while (avcodec_receive_frame(g_dec, frm) == 0) {
                 uint8_t *dst[4] = { frame_tmp, NULL, NULL, NULL };
@@ -959,6 +1180,18 @@ static void *video_thread(void *arg)
                 sws_scale(g_sws, (const uint8_t * const *)frm->data, frm->linesize,
                           0, frm->height, dst, dst_stride);
                 compute_focus(frame_tmp);
+
+                /* record the same picture the user sees, thermometry overlay included */
+                if (recording) {
+                    pthread_mutex_lock(&mp4_lock);
+                    if (g_mp4.open) {
+                        memcpy(rec_rgb, frame_tmp, sizeof(rec_rgb));
+                        overlay_all(rec_rgb, VIEW_W, VIEW_H);
+                        mp4_frame(rec_rgb);
+                        rec_frames++;
+                    }
+                    pthread_mutex_unlock(&mp4_lock);
+                }
                 pthread_mutex_lock(&lock);
                 memcpy(frame_pending, frame_tmp, sizeof(frame_pending));
                 frame_ready = 1;
@@ -1489,25 +1722,24 @@ static void record_start(void)
     if (recording) return;
     char ts[32], path[256];
     stamp_now(ts, sizeof(ts));
-    snprintf(path, sizeof(path), MEDIA_DIR "/video_%s.avi", ts);
-    int w = (g_dec && g_dec->width) ? g_dec->width : IMG_W;
-    int h = (g_dec && g_dec->height) ? g_dec->height : IMG_H;
-    pthread_mutex_lock(&avi_lock);
-    g_avi = avi_open(path, w, h, 25);
-    if (!g_avi) { pthread_mutex_unlock(&avi_lock); printf("avi open failed\n"); return; }
+    snprintf(path, sizeof(path), MEDIA_DIR "/video_%s.mp4", ts);
+    pthread_mutex_lock(&mp4_lock);
+    if (mp4_start(path, VIEW_W, VIEW_H, 25) != 0) {
+        pthread_mutex_unlock(&mp4_lock);
+        return;
+    }
     rec_frames = 0;
     recording = 1;
-    pthread_mutex_unlock(&avi_lock);
+    pthread_mutex_unlock(&mp4_lock);
 }
 
 static void record_stop(void)
 {
     if (!recording) return;
-    pthread_mutex_lock(&avi_lock);
+    pthread_mutex_lock(&mp4_lock);
     recording = 0;
-    avi_close(g_avi);
-    g_avi = NULL;
-    pthread_mutex_unlock(&avi_lock);
+    mp4_stop();
+    pthread_mutex_unlock(&mp4_lock);
     files_dirty = 1;
 }
 
@@ -1527,20 +1759,26 @@ static void http_poster(int fd, const char *name)
 {
     char path[512];
     snprintf(path, sizeof(path), MEDIA_DIR "/%s", name);
-    struct avi_reader r;
-    if (avi_open_reader(path, &r) != 0) {
+    static struct vid_src v;
+    static uint8_t buf[VID_W * VID_H * 2];
+
+    if (vs_open(&v, path, VID_W, VID_H) != 0) {
         http_send(fd, "404 Not Found", "text/plain", (const uint8_t *)"no", 2);
         return;
     }
-    uint8_t *jpg = NULL;
-    size_t n = 0;
-    if (avi_next_jpeg(&r, &jpg, &n) == 0) {
-        http_send(fd, "200 OK", "image/jpeg", jpg, n);
-        free(jpg);
-    } else {
-        http_send(fd, "404 Not Found", "text/plain", (const uint8_t *)"no", 2);
+    int got = (vs_next(&v, buf) == 0);
+    vs_close(&v);
+
+    if (got) {
+        uint8_t *jpg = NULL;
+        size_t n = 0;
+        if (encode_jpeg_mem(buf, VID_W, VID_H, 80, &jpg, &n) == 0 && jpg) {
+            http_send(fd, "200 OK", "image/jpeg", jpg, n);
+            free(jpg);
+            return;
+        }
     }
-    avi_close_reader(&r);
+    http_send(fd, "404 Not Found", "text/plain", (const uint8_t *)"no", 2);
 }
 
 /* ---- CRC32 for the zip writer ---- */
@@ -1807,6 +2045,9 @@ static void http_listing(int fd)
         ".then(()=>{toast('\u5df2\u5220\u9664 '+names.length+' \u4e2a');checked.clear();list()})}"
         "function zipSel(){let names=[...checked];"
         "if(!names.length){toast('\u5148\u9009\u4e2d\u6587\u4ef6');return}"
+        "if(names.length===1){"
+        "location.href='/files/'+encodeURIComponent(names[0])+'?dl=1';"
+        "toast('\u5f00\u59cb\u4e0b\u8f7d');return}"
         "location.href='/zip?'+names.map(n=>'f='+encodeURIComponent(n)).join('&');"
         "toast('\u6b63\u5728\u6253\u5305 '+names.length+' \u4e2a\u6587\u4ef6')}"
         "function closeOv(){let o=document.getElementById('ov');if(o)o.remove()}"
@@ -1830,9 +2071,10 @@ static void http_listing(int fd)
         "let cb=document.createElement('input');cb.type='checkbox';cb.checked=checked.has(f.name);"
         "cb.onchange=()=>toggle(f.name);"
         "let th=document.createElement('img');th.className='thumb';"
-        "th.src=f.name.endsWith('.avi')?('/poster?f='+encodeURIComponent(f.name))"
+        "th.src=/\.(avi|mp4)$/.test(f.name)?('/poster?f='+encodeURIComponent(f.name))"
         ":('/files/'+encodeURIComponent(f.name));th.onclick=()=>preview(th.src);"
-        "let a=document.createElement('a');a.className='name';a.href='/files/'+f.name;"
+        "let a=document.createElement('a');a.className='name';"
+        "a.href='/files/'+encodeURIComponent(f.name)+'?dl=1';"
         "a.textContent=f.name;"
         "let s=document.createElement('span');s.className='sz';"
         "s.textContent=(f.size/1024).toFixed(0)+' KB';"
@@ -2014,7 +2256,7 @@ static void *mjpeg_stream_thread(void *arg)
     return NULL;
 }
 
-static void http_file(int fd, const char *name)
+static void http_file_ex(int fd, const char *name, int as_attachment)
 {
     if (strstr(name, "..")) { http_send(fd, "403 Forbidden", "text/plain", (const uint8_t *)"no", 2); return; }
     char path[512];
@@ -2025,14 +2267,22 @@ static void http_file(int fd, const char *name)
     const char *ctype = "application/octet-stream";
     if (strstr(name, ".jpg")) ctype = "image/jpeg";
     else if (strstr(name, ".avi")) ctype = "video/x-msvideo";
+    else if (strstr(name, ".mp4")) ctype = "video/mp4";
     else if (strstr(name, ".json")) ctype = "application/json";
 
     fseek(f, 0, SEEK_END);
     long size = ftell(f);
     fseek(f, 0, SEEK_SET);
 
-    char head[256];
-    int n = snprintf(head, sizeof(head),
+    char head[512];
+    int n;
+    if (as_attachment)
+        n = snprintf(head, sizeof(head),
+                     "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %ld\r\n"
+                     "Content-Disposition: attachment; filename=\"%s\"\r\n"
+                     "Connection: close\r\n\r\n", ctype, size, name);
+    else
+        n = snprintf(head, sizeof(head),
                      "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %ld\r\n"
                      "Connection: close\r\n\r\n", ctype, size);
     send(fd, head, n, 0);
@@ -2041,6 +2291,11 @@ static void http_file(int fd, const char *name)
     size_t got;
     while ((got = fread(buf, 1, sizeof(buf), f)) > 0) send(fd, buf, got, 0);
     fclose(f);
+}
+
+static void http_file(int fd, const char *name)
+{
+    http_file_ex(fd, name, 0);
 }
 
 static void *http_thread(void *arg)
@@ -2201,7 +2456,16 @@ static void *http_thread(void *arg)
                     record_stop();
                     http_send(fd, "200 OK", "text/plain", (const uint8_t *)"stopped", 7);
                 } else if (strncmp(path, "/files/", 7) == 0) {
-                    http_file(fd, path + 7);
+                    /* ?dl=1 forces a download; without it the browser decides */
+                    char fname[256];
+                    snprintf(fname, sizeof(fname), "%s", path + 7);
+                    char *q = strchr(fname, '?');
+                    int dl = 0;
+                    if (q) {
+                        *q = 0;
+                        dl = strstr(q + 1, "dl=1") != NULL;
+                    }
+                    http_file_ex(fd, fname, dl);
                 } else {
                     http_send(fd, "404 Not Found", "text/plain", (const uint8_t *)"no", 2);
                 }
@@ -2821,7 +3085,8 @@ static void files_scan(void)
         if (e->d_name[0] == '.') continue;
         size_t n = strlen(e->d_name);
         int keep = (n > 4) && (!strcmp(e->d_name + n - 4, ".jpg") ||
-                               !strcmp(e->d_name + n - 4, ".avi"));
+                               !strcmp(e->d_name + n - 4, ".avi") ||
+                               !strcmp(e->d_name + n - 4, ".mp4"));
         if (!keep) continue;
         char path[512];
         snprintf(path, sizeof(path), MEDIA_DIR "/%s", e->d_name);
@@ -2917,7 +3182,7 @@ static void close_preview(void)
 static void on_preview_play(lv_event_t *e)
 {
     (void)e;
-    if (!vid_reader.f) return;
+    if (!vid_src.fmt) return;
     vid_playing = !vid_playing;
     if (preview_play)
         lv_label_set_text(lv_obj_get_child(preview_play, 0),
@@ -3070,7 +3335,7 @@ static void preview_open(const char *name)
         }
     } else {
         video_preview_stop();
-        if (avi_open_reader(path, &vid_reader) == 0) {
+        if (vs_open(&vid_src, path, VID_W, VID_H) == 0) {
             vid_stop = 0;
             vid_playing = 1;
             if (pthread_create(&vid_tid, NULL, video_preview_thread, NULL) == 0)
@@ -3166,18 +3431,13 @@ static void *thumbs_thread(void *arg)
                 ok = 1;
             }
         } else {
-            struct avi_reader r;
-            if (avi_open_reader(path, &r) == 0) {
-                uint8_t *jpg = NULL;
-                size_t jl = 0;
-                if (avi_next_jpeg(&r, &jpg, &jl) == 0) {
-                    if (jpeg_mem_to_rgb565(jpg, jl, full, &w, &h) == 0 && w > 0 && h > 0) {
-                        thumb_from_rgb565(full, w, h, g_thumbs[i].buf);
-                        ok = 1;
-                    }
-                    free(jpg);
+            static struct vid_src v;
+            if (vs_open(&v, path, VID_W, VID_H) == 0) {
+                if (vs_next(&v, full) == 0) {
+                    thumb_from_rgb565(full, VID_W, VID_H, g_thumbs[i].buf);
+                    ok = 1;
                 }
-                avi_close_reader(&r);
+                vs_close(&v);
             }
         }
         g_thumbs[i].ready = ok;
@@ -3213,7 +3473,8 @@ static void files_rebuild(void)
     for (int i = 0; i < n; i++) {
         {
             size_t l2 = strlen(g_files[i].name);
-            int vid = (l2 > 4) && !strcmp(g_files[i].name + l2 - 4, ".avi");
+            int vid = (l2 > 4) && (!strcmp(g_files[i].name + l2 - 4, ".avi") ||
+                               !strcmp(g_files[i].name + l2 - 4, ".mp4"));
             if (file_filter == 1 && vid) continue;
             if (file_filter == 2 && !vid) continue;
         }
@@ -3229,7 +3490,8 @@ static void files_rebuild(void)
         lv_obj_set_size(img, TW, TH);
         lv_obj_set_pos(img, 4, 4);
         size_t nm_len = strlen(g_files[i].name);
-        int is_vid = (nm_len > 4) && !strcmp(g_files[i].name + nm_len - 4, ".avi");
+        int is_vid = (nm_len > 4) && (!strcmp(g_files[i].name + nm_len - 4, ".avi") ||
+                                      !strcmp(g_files[i].name + nm_len - 4, ".mp4"));
         lv_obj_set_style_border_color(img, lv_color_hex(is_vid ? 0xD9A441 : 0x2F343B), 0);
         lv_obj_set_style_border_width(img, 2, 0);
 

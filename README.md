@@ -24,7 +24,7 @@
 | **调色板** | 白热 / 黑热 / 铁红1 / 铁红2 / 彩虹 / 融合1 / 融合2 / 棕褐 |
 | **拍照** | 480×360 JPEG + 同名 `.json`（记录当时温度快照），可叠加测温点 |
 | **测温叠加** | 拍照/录像时把最高/最低/中心/自选测点的读数烧进画面，设置页可开关 |
-| **录像** | 直接封装 RTSP 的 MJPEG 帧为 AVI，**不重新编码** |
+| **录像** | **H.264 / MP4**（480×360 25fps），手机可直接播放；断电也不会毁掉整段 |
 | **文件管理** | 相册网格（缩略图 + 时间 + 视频角标），可按 全部/照片/视频 筛选，滑动浏览全部 |
 | **预览** | 全屏查看，**左右滑动切换**（带滑入动画），可删除 |
 | **对焦辅助** | Tenengrad 梯度实时评价清晰度，底部横条 + 85% 参考刻度 |
@@ -253,7 +253,8 @@ nmcli、拍照、录像等阻塞操作都在工作线程里，不阻塞界面。
 | `GET /files.json` | 文件列表 |
 | `GET /poster?f=` | 视频首帧封面 |
 | `GET /zip?f=A&f=B` | 打包下载 |
-| `GET /files/<名字>` | 下载文件 |
+| `GET /files/<名字>` | 取文件（浏览器决定内联还是下载） |
+| `GET /files/<名字>?dl=1` | 强制下载（带 Content-Disposition） |
 | `GET /delete?f=` | 删除（照片会连带删 .json） |
 | `GET /capture` · `/record/start` · `/record/stop` | 拍照 / 录像 |
 | `GET /color?b=60&c=70` · `/screen?b=50` | 调图像 / 屏幕亮度 |
@@ -265,7 +266,8 @@ nmcli、拍照、录像等阻塞操作都在工作线程里，不阻塞界面。
 
 - `photo_YYYYmmdd_HHMMSS.jpg` — 480×360 热图（不含 UI 覆盖层）
 - `photo_YYYYmmdd_HHMMSS.json` — `{"max":…,"min":…,"avg":…,"center":…}`
-- `video_YYYYmmdd_HHMMSS.avi` — 320×240 MJPEG 25 fps，VLC 可直接播
+- `video_YYYYmmdd_HHMMSS.mp4` — 480×360 H.264 25 fps，手机/电脑都能直接播
+  （早期版本录的是 `.avi`，仍然可以播放和下载）
 
 机芯配置页与端口转发：
 
@@ -322,6 +324,36 @@ DDR 参数/去掉无用外设探测，收益有限，没动。
 
 RTSP 源就是 MJPEG，把 `AVPacket` 原样写进自己实现的 AVI（RIFF）容器，
 不解码不编码，录像时 CPU 几乎不增加。
+
+### 录像格式：MP4 / H.264
+
+早期版本把机芯的 MJPEG 帧原样封进 AVI，零编码、零 CPU，**但手机播不了**。
+现在改为 H.264 + MP4：
+
+```c
+enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;   /* SPS/PPS 进 avcC，MP4 必须 */
+av_opt_set(priv, "preset", "ultrafast", 0);
+av_opt_set(priv, "tune", "zerolatency", 0);
+av_dict_set(&opts, "movflags", "frag_keyframe+empty_moov+default_base_moof", 0);
+```
+
+几个关键点：
+
+- **`AV_CODEC_FLAG_GLOBAL_HEADER` 不能少**：不设置的话 SPS/PPS 不在 extradata 里，
+  MP4 就没有 `avcC` box，所有播放器都会报 "Invalid data found"。
+- **碎片 MP4**（`frag_keyframe+empty_moov`）：边录边写，拔电最多丢最后几帧，
+  不会像普通 MP4 那样因为没来得及写 moov 而整个文件报废。
+- **ultrafast + zerolatency**：实测 480×360 编码约 2ms/帧。
+- 录的是**屏幕上看到的那一帧**，所以测温叠加自然也在视频里。
+
+实测开销（录像 10 秒）：
+
+| 状态 | CPU | 帧率 |
+|---|---|---|
+| 空闲 | 59% | 24.5 fps |
+| 录像中 | 120%（多线程编码） | 24.8 fps |
+
+编码跑在别的核上，**画面帧率不受影响**。
 
 ### 网页布局自适应
 
@@ -506,7 +538,7 @@ Date 头就是它的开机时长），所以能区分"服务没起来"和"机芯
 |---|---|
 | 点测温 1 Hz | 与中心测温共用温度矩阵 |
 | 照片不含标注 | 存纯热图，温度在同名 json |
-| 录像不含 UI | 只录机芯原始画面 |
+| 录像不含 UI | 只录热图画面（含测温叠加），不含按钮和状态栏 |
 | 测温点不持久化 | 重启清空 |
 | 预览视频 10 fps | 限流换取无撕裂 |
 | 机芯自带预览不可用 | 它用 ActiveX 插件，现代浏览器不支持；用 :8080 的流代替 |
