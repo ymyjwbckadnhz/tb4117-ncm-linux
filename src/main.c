@@ -1580,6 +1580,24 @@ static void put32(uint8_t *p, uint32_t v)
     p[0] = v & 0xFF; p[1] = (v >> 8) & 0xFF; p[2] = (v >> 16) & 0xFF; p[3] = v >> 24;
 }
 
+/* send() may write less than asked (slow Wi-Fi, large video files), which would
+ * silently corrupt the archive. Everything in the zip writer goes through this. */
+static int send_all(int fd, const void *buf, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)buf;
+    while (len > 0) {
+        ssize_t k = send(fd, p, len, 0);
+        if (k < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (k == 0) return -1;
+        p += k;
+        len -= (size_t)k;
+    }
+    return 0;
+}
+
 #define ZIP_MAX 32
 
 static void http_zip(int fd, char names[][128], int n)
@@ -1609,7 +1627,7 @@ static void http_zip(int fd, char names[][128], int n)
                       "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\n"
                       "Content-Disposition: attachment; filename=\"4117-photos.zip\"\r\n"
                       "Content-Length: %ld\r\nConnection: close\r\n\r\n", total);
-    send(fd, head, hn, 0);
+    send_all(fd, head, hn);
 
     long *offsets = calloc((size_t)n, sizeof(long));
     long pos = 0;
@@ -1628,8 +1646,8 @@ static void http_zip(int fd, char names[][128], int n)
         put32(h + 22, (uint32_t)sizes[i]);
         put16(h + 26, nlen);
         put16(h + 28, 0);
-        send(fd, h, 30, 0);
-        send(fd, names[i], nlen, 0);
+        send_all(fd, h, 30);
+        send_all(fd, names[i], nlen);
 
         offsets[i] = pos;
         pos += 30 + nlen;
@@ -1640,12 +1658,13 @@ static void http_zip(int fd, char names[][128], int n)
         if (f) {
             uint8_t buf[32768];
             size_t got;
-            while ((got = fread(buf, 1, sizeof(buf), f)) > 0) send(fd, buf, got, 0);
+            while ((got = fread(buf, 1, sizeof(buf), f)) > 0) send_all(fd, buf, got);
             fclose(f);
         }
         pos += sizes[i];
     }
 
+    long cd_start = pos;                  /* central directory begins here */
     for (int i = 0; i < n; i++) {
         uint8_t c[46];
         uint16_t nlen = (uint16_t)strlen(names[i]);
@@ -1666,8 +1685,9 @@ static void http_zip(int fd, char names[][128], int n)
         put16(c + 36, 0);
         put32(c + 38, 0);
         put32(c + 42, (uint32_t)offsets[i]);
-        send(fd, c, 46, 0);
-        send(fd, names[i], nlen, 0);
+        send_all(fd, c, 46);
+        send_all(fd, names[i], nlen);
+        pos += 46 + nlen;
     }
 
     uint8_t e[22];
@@ -1676,10 +1696,12 @@ static void http_zip(int fd, char names[][128], int n)
     put16(e + 6, 0);
     put16(e + 8, (uint16_t)n);
     put16(e + 10, (uint16_t)n);
-    put32(e + 12, (uint32_t)(total - 22));
-    put32(e + 16, (uint32_t)pos);
+    /* cd_size must cover only the central directory, not the local entries;
+     * cd_offset is where that directory starts. */
+    put32(e + 12, (uint32_t)(pos - cd_start));
+    put32(e + 16, (uint32_t)cd_start);
     put16(e + 20, 0);
-    send(fd, e, 22, 0);
+    send_all(fd, e, 22);
 
     free(offsets);
     printf("zip: %d files, %ld bytes\n", n, total);
