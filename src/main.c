@@ -989,6 +989,7 @@ struct mp4_rec {
 static struct mp4_rec g_mp4;
 static pthread_mutex_t mp4_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t rec_rgb[VIEW_W * VIEW_H * 2];
+static char g_mp4_path[256];
 
 static void mp4_teardown(void)
 {
@@ -1062,6 +1063,7 @@ static int mp4_start(const char *path, int w, int h, int fps)
     av_dict_free(&opts);
     if (rc < 0) goto fail;
 
+    snprintf(g_mp4_path, sizeof(g_mp4_path), "%s", path);
     g_mp4.w = w;
     g_mp4.h = h;
     g_mp4.fps = fps;
@@ -1118,6 +1120,78 @@ static void mp4_stop(void)
 
     printf("mp4: closed, %lld frames\n", (long long)frames);
     fflush(stdout);
+}
+
+/* A fragmented MP4 plays, but its mvhd carries duration 0 and some apps (WeChat
+ * among them) then refuse to forward it. Rewrite the container as a plain MP4
+ * with moov in front: no re-encoding, just a remux. */
+static int mp4_finalize(const char *path)
+{
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+
+    AVFormatContext *in = NULL;
+    if (avformat_open_input(&in, path, NULL, NULL) < 0) return -1;
+    if (avformat_find_stream_info(in, NULL) < 0) { avformat_close_input(&in); return -1; }
+
+    AVFormatContext *out = NULL;
+    if (avformat_alloc_output_context2(&out, NULL, "mp4", tmp) < 0 || !out) {
+        avformat_close_input(&in);
+        return -1;
+    }
+
+    int ok = 1;
+    for (unsigned i = 0; i < in->nb_streams; i++) {
+        AVStream *st = avformat_new_stream(out, NULL);
+        if (!st) { ok = 0; break; }
+        if (avcodec_parameters_copy(st->codecpar, in->streams[i]->codecpar) < 0) { ok = 0; break; }
+        st->codecpar->codec_tag = 0;
+        st->time_base = in->streams[i]->time_base;
+    }
+
+    if (ok && avio_open(&out->pb, tmp, AVIO_FLAG_WRITE) >= 0) {
+        AVDictionary *opts = NULL;
+        av_dict_set(&opts, "movflags", "+faststart", 0);
+        if (avformat_write_header(out, &opts) >= 0) {
+            AVPacket *pkt = av_packet_alloc();
+            while (pkt && av_read_frame(in, pkt) >= 0) {
+                if ((unsigned)pkt->stream_index < out->nb_streams) {
+                    AVStream *is = in->streams[pkt->stream_index];
+                    AVStream *os = out->streams[pkt->stream_index];
+                    av_packet_rescale_ts(pkt, is->time_base, os->time_base);
+                    pkt->pos = -1;
+                    av_interleaved_write_frame(out, pkt);
+                }
+                av_packet_unref(pkt);
+            }
+            av_packet_free(&pkt);
+            av_write_trailer(out);
+        }
+        av_dict_free(&opts);
+    } else {
+        ok = 0;
+    }
+
+    if (out->pb) avio_closep(&out->pb);
+    avformat_free_context(out);
+    avformat_close_input(&in);
+
+    if (!ok) {
+        remove(tmp);
+        return -1;
+    }
+    return rename(tmp, path);
+}
+
+static void *mp4_finalize_thread(void *arg)
+{
+    char *path = arg;
+    int rc = mp4_finalize(path);
+    printf("mp4: remux %s -> %s\n", path, rc == 0 ? "plain mp4" : "FAILED");
+    fflush(stdout);
+    free(path);
+    files_dirty = 1;
+    return NULL;
 }
 
 static void *video_thread(void *arg)
@@ -1740,6 +1814,18 @@ static void record_stop(void)
     recording = 0;
     mp4_stop();
     pthread_mutex_unlock(&mp4_lock);
+
+    /* remux in the background: a long recording would otherwise freeze the UI */
+    if (g_mp4_path[0]) {
+        char *p = strdup(g_mp4_path);
+        pthread_t th;
+        if (p && pthread_create(&th, NULL, mp4_finalize_thread, p) == 0) {
+            pthread_detach(th);
+        } else {
+            free(p);
+        }
+        g_mp4_path[0] = 0;
+    }
     files_dirty = 1;
 }
 

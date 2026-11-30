@@ -343,6 +343,16 @@ av_dict_set(&opts, "movflags", "frag_keyframe+empty_moov+default_base_moof", 0);
   MP4 就没有 `avcC` box，所有播放器都会报 "Invalid data found"。
 - **碎片 MP4**（`frag_keyframe+empty_moov`）：边录边写，拔电最多丢最后几帧，
   不会像普通 MP4 那样因为没来得及写 moov 而整个文件报废。
+- **停止录制后重写容器**：碎片 MP4 的 `mvhd` 里 duration 是 0，播放器显示
+  `00:00`，微信这类应用会因此拒绝转发。所以停止时后台把容器转成普通 MP4
+  （`movflags=+faststart`，moov 前置），只换容器不重编码：
+
+  ```
+  mp4: closed, 200 frames
+  mp4: remux video_20261130_112807.mp4 -> plain mp4
+  ```
+
+  实测转完 `duration=8.000000`，`ftyp → moov → mdat` 顺序正确。
 - **ultrafast + zerolatency**：实测 480×360 编码约 2ms/帧。
 - 录的是**屏幕上看到的那一帧**，所以测温叠加自然也在视频里。
 
@@ -532,6 +542,19 @@ Date 头就是它的开机时长），所以能区分"服务没起来"和"机芯
 
 ---
 
+### 修老录像的时长
+
+`mp4fix` 把碎片 MP4 重写成普通 MP4（只换容器，不动 H.264 数据）：
+
+```bash
+gcc -O2 -o mp4fix tools/mp4fix.c $(pkg-config --cflags --libs libavformat libavcodec libavutil)
+sudo ./mp4fix ~/linux-app/media/*.mp4
+```
+
+修复前 `duration=0`，修复后是真实时长。
+
+---
+
 ## 已知限制
 
 | 限制 | 说明 |
@@ -539,6 +562,7 @@ Date 头就是它的开机时长），所以能区分"服务没起来"和"机芯
 | 点测温 1 Hz | 与中心测温共用温度矩阵 |
 | 照片不含标注 | 存纯热图，温度在同名 json |
 | 录像不含 UI | 只录热图画面（含测温叠加），不含按钮和状态栏 |
+| 录制中拔电 | 文件仍可播放，但时长为 0；用 `mp4fix` 修一次即可 |
 | 测温点不持久化 | 重启清空 |
 | 预览视频 10 fps | 限流换取无撕裂 |
 | 机芯自带预览不可用 | 它用 ActiveX 插件，现代浏览器不支持；用 :8080 的流代替 |
@@ -562,7 +586,9 @@ linux-app/
 │   ├── drm_grab.c         直接读 DRM plane 截图
 │   ├── diag_display.sh    黑屏排查
 │   ├── install_service.sh 安装 systemd 服务
-│   └── run_app.sh         前台运行
+│   ├── run_app.sh         前台运行
+│   ├── mp4fix.c           把碎片 MP4 修成普通 MP4（批量修老录像）
+│   └── tb4117-probe.sh    机芯状态看门狗（自愈 + 持久日志）
 ├── docs/                  板子配置、ISAPI 实测、界面截图
 ├── lv_conf.h
 ├── CMakeLists.txt
