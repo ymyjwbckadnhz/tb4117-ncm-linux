@@ -518,7 +518,7 @@ Cookie、Digest、chunked 全部端到端正确。
 ### 自动自愈
 
 `tb4117-probe.service` 每 2 秒采样 ping / 80 / 554。
-如果 **ping 和 80 都通、但 554 连续 150 秒不通**，就通过 ISAPI 给机芯下发重启
+如果 **ping 和 80 都通、但 554 连续 60 秒不通**，就通过 ISAPI 给机芯下发重启
 （`PUT /ISAPI/System/reboot`），10 分钟内最多一次。
 
 ```

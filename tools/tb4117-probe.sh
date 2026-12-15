@@ -27,7 +27,7 @@ if [ -r "$CONF" ]; then
     v=$(sed -n 's/^auth=//p'   "$CONF" | head -1); [ -n "$v" ] && AUTH=$v
 fi
 
-STUCK_SECONDS=${STUCK_SECONDS:-150}   # http up but no rtsp for this long -> reboot
+STUCK_SECONDS=${STUCK_SECONDS:-60}    # http up but no rtsp for this long -> reboot
 REBOOT_COOLDOWN=${REBOOT_COOLDOWN:-600}
 
 # ---------------------------------------------------------------- helpers
