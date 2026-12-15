@@ -45,12 +45,19 @@ static char cfg_camera_ip[64] = "192.168.64.64";
 static char cfg_auth[128]     = "admin:admin";
 static char cfg_module_url[128];
 static char cfg_rtsp_url[256];
-static char cfg_temp_url[512];
 static int  cfg_from_file;
 
 #define AUTH        cfg_auth
 #define RTSP_URL    cfg_rtsp_url
-#define TEMP_URL    cfg_temp_url
+
+/* Module 5V switch: GPIO0_A5 on the 39P EXP header (Linux gpio 5) driving an
+ * external MOS. Disabled by default — the current adapter is wired straight
+ * through. Once the MOS is fitted set in device.conf:
+ *   mod_pwr_gpio=5
+ *   mod_pwr_on=high      (or low, depending on the MOS circuit)
+ */
+static int g_mod_pwr_gpio = -1;
+static int g_mod_pwr_on_level = 1;
 
 /* build "<module_url><path>" at runtime (the URL is no longer a literal) */
 #define MODULE_URI(path)                                                       \
@@ -80,6 +87,8 @@ static void config_load(void)
 
             if (!strcmp(key, "camera")) snprintf(cfg_camera_ip, sizeof(cfg_camera_ip), "%s", val);
             else if (!strcmp(key, "auth")) snprintf(cfg_auth, sizeof(cfg_auth), "%s", val);
+            else if (!strcmp(key, "mod_pwr_gpio")) g_mod_pwr_gpio = atoi(val);
+            else if (!strcmp(key, "mod_pwr_on")) g_mod_pwr_on_level = strcmp(val, "low") ? 1 : 0;
         }
         fclose(f);
         cfg_from_file = 1;
@@ -88,9 +97,6 @@ static void config_load(void)
     snprintf(cfg_module_url, sizeof(cfg_module_url), "http://%s", cfg_camera_ip);
     snprintf(cfg_rtsp_url, sizeof(cfg_rtsp_url),
              "rtsp://%s@%s:554/Streaming/Channels/101", cfg_auth, cfg_camera_ip);
-    snprintf(cfg_temp_url, sizeof(cfg_temp_url),
-             "%s/ISAPI/Thermal/channels/1/thermometry/1/rulesTemperatureInfo?format=json",
-             cfg_module_url);
 
     printf("config: camera=%s auth=%s (%s)\n", cfg_camera_ip,
            strchr(cfg_auth, ':') ? "***" : "?", cfg_from_file ? "device.conf" : "defaults");
@@ -102,6 +108,41 @@ static void config_load(void)
         printf("config:   auth=admin:你的密码\n");
     }
     fflush(stdout);
+}
+
+/* ---- module 5V switch (GPIO + external MOS) ---- */
+
+static int sysfs_write_str(const char *path, const char *s)
+{
+    FILE *f = fopen(path, "w");
+    if (!f) return -1;
+    fputs(s, f);
+    fclose(f);
+    return 0;
+}
+
+static int module_power_set(int on)
+{
+    if (g_mod_pwr_gpio < 0) return -1;
+    char p[128], n[16];
+    int level = on ? g_mod_pwr_on_level : !g_mod_pwr_on_level;
+
+    snprintf(p, sizeof(p), "/sys/class/gpio/gpio%d/direction", g_mod_pwr_gpio);
+    if (sysfs_write_str(p, "out") != 0) {
+        snprintf(n, sizeof(n), "%d", g_mod_pwr_gpio);
+        if (sysfs_write_str("/sys/class/gpio/export", n) != 0) {
+            printf("module power: cannot export gpio%d\n", g_mod_pwr_gpio);
+            fflush(stdout);
+            return -1;
+        }
+        sysfs_write_str(p, "out");
+    }
+    snprintf(p, sizeof(p), "/sys/class/gpio/gpio%d/value", g_mod_pwr_gpio);
+    int rc = sysfs_write_str(p, level ? "1" : "0");
+    printf("module power: %s (gpio%d=%d)%s\n", on ? "on" : "off",
+           g_mod_pwr_gpio, level, rc ? " FAILED" : "");
+    fflush(stdout);
+    return rc;
 }
 
 static uint8_t frame_tmp[VIEW_W * VIEW_H * 2];   /* worker decodes here */
@@ -463,6 +504,9 @@ static lv_obj_t *btn_photo, *lbl_rec;
 static lv_obj_t *focus_track, *focus_fill, *focus_peak;
 static lv_obj_t *sl_bright, *sl_contrast, *sl_screen;
 static lv_obj_t *btn_overlay;
+static lv_obj_t *btn_shutdown;
+static int shut_armed = 0;
+static uint32_t shut_arm_ms = 0;
 static lv_obj_t *img_preview_sm;
 #define SMALL_W 320
 #define SMALL_H 240
@@ -990,6 +1034,7 @@ static struct mp4_rec g_mp4;
 static pthread_mutex_t mp4_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t rec_rgb[VIEW_W * VIEW_H * 2];
 static char g_mp4_path[256];
+static volatile int mp4_remux_busy = 0;
 
 static void mp4_teardown(void)
 {
@@ -1191,6 +1236,7 @@ static void *mp4_finalize_thread(void *arg)
     fflush(stdout);
     free(path);
     files_dirty = 1;
+    mp4_remux_busy = 0;
     return NULL;
 }
 
@@ -1283,34 +1329,16 @@ static void *video_thread(void *arg)
     return NULL;
 }
 
-static int parse_double(const char *json, const char *key, double *out)
-{
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\":", key);
-    const char *p = strstr(json, pat);
-    if (!p) return -1;
-    *out = atof(p + strlen(pat));
-    return 0;
-}
-
-/* parse positionX/positionY of the first point object after `from` */
-static int parse_point_at(const char *from, double *x, double *y)
-{
-    if (!from) return -1;
-    const char *p = strstr(from, "positionX");
-    if (!p) return -1;
-    *x = atof(strchr(p, ':') + 1);
-    p = strstr(p, "positionY");
-    if (!p) return -1;
-    *y = atof(strchr(p, ':') + 1);
-    return 0;
-}
-
 #define MAT_W 160
 #define MAT_H 120
 #define MAT_BYTES (MAT_W * MAT_H * 4)
 
-/* pull jpegPicWithAppendData and read the centre pixel of the float matrix */
+/* One request serves everything: jpegPicWithAppendData returns the 160x120
+ * float temperature matrix, from which max/min/avg + their positions, the
+ * centre reading and every spot reading are derived. This replaces the old
+ * 5 Hz rulesTemperatureInfo polling: the module's HTTP server always answers
+ * "Connection: close" and Digest costs two TCP connections per request, so
+ * every request is expensive. */
 static void *matrix_thread(void *arg)
 {
     (void)arg;
@@ -1327,10 +1355,28 @@ static void *matrix_thread(void *arg)
                 if (body && (size_t)(buf.data + buf.len - (body + 4)) >= MAT_BYTES) {
                     const float *m = (const float *)(body + 4);
                     float c = m[(MAT_H / 2) * MAT_W + (MAT_W / 2)];
+                    float tmax = m[0], tmin = m[0];
+                    double sum = 0;
+                    int imax = 0, imin = 0;
+                    for (int i = 0; i < MAT_W * MAT_H; i++) {
+                        float v = m[i];
+                        sum += v;
+                        if (v > tmax) { tmax = v; imax = i; }
+                        if (v < tmin) { tmin = v; imin = i; }
+                    }
                     pthread_mutex_lock(&lock);
                     g_center.value = c;
                     g_center.valid = 1;
                     g_center.version++;
+                    g_temps.max = tmax;
+                    g_temps.min = tmin;
+                    g_temps.avg = sum / (MAT_W * MAT_H);
+                    g_temps.max_x = (double)(imax % MAT_W) / (MAT_W - 1);
+                    g_temps.max_y = (double)(imax / MAT_W) / (MAT_H - 1);
+                    g_temps.min_x = (double)(imin % MAT_W) / (MAT_W - 1);
+                    g_temps.min_y = (double)(imin / MAT_W) / (MAT_H - 1);
+                    g_temps.valid = 1;
+                    g_temps.version++;
                     for (int i = 0; i < spot_count; i++) {
                         int sx = spots[i].x * MAT_W / VIEW_W;
                         int sy = spots[i].y * MAT_H / VIEW_H;
@@ -1345,42 +1391,7 @@ static void *matrix_thread(void *arg)
                 }
             }
         }
-        usleep(900 * 1000);
-    }
-    free(buf.data);
-    curl_easy_cleanup(curl);
-    return NULL;
-}
-
-static void *temp_thread(void *arg)
-{
-    (void)arg;
-    CURL *curl = curl_easy_init();
-    struct membuf buf = { 0 };
-    while (running) {
-        if (http_get(curl, TEMP_URL, &buf, 5) == 0) {
-            char *json = malloc(buf.len + 1);
-            memcpy(json, buf.data, buf.len);
-            json[buf.len] = 0;
-            double mx, mn, av, px = 0.5, py = 0.5, nx = 0.5, ny = 0.5;
-            if (parse_double(json, "maxTemperature", &mx) == 0 &&
-                parse_double(json, "minTemperature", &mn) == 0 &&
-                parse_double(json, "averageTemperature", &av) == 0) {
-                parse_point_at(strstr(json, "\"MaxTemperaturePoint\""), &px, &py);
-                parse_point_at(strstr(json, "\"MinTemperaturePoint\""), &nx, &ny);
-                pthread_mutex_lock(&lock);
-                g_temps.max = mx;
-                g_temps.min = mn;
-                g_temps.avg = av;
-                g_temps.max_x = px; g_temps.max_y = py;
-                g_temps.min_x = nx; g_temps.min_y = ny;
-                g_temps.valid = 1;
-                g_temps.version++;
-                pthread_mutex_unlock(&lock);
-            }
-            free(json);
-        }
-        usleep(200 * 1000);
+        usleep(450 * 1000);          /* ~2.2 Hz, all readings in one request */
     }
     free(buf.data);
     curl_easy_cleanup(curl);
@@ -1819,14 +1830,92 @@ static void record_stop(void)
     if (g_mp4_path[0]) {
         char *p = strdup(g_mp4_path);
         pthread_t th;
+        mp4_remux_busy = 1;
         if (p && pthread_create(&th, NULL, mp4_finalize_thread, p) == 0) {
             pthread_detach(th);
         } else {
             free(p);
+            mp4_remux_busy = 0;
         }
         g_mp4_path[0] = 0;
     }
     files_dirty = 1;
+}
+
+/* ---------------- soft shutdown: board + module ---------------- */
+
+static volatile int shutting_down = 0;
+
+static int module_usb_present(void)
+{
+    return access("/sys/bus/usb/devices/1-1", F_OK) == 0;
+}
+
+/* PUT /ISAPI/System/reboot — the module has no "power off" API, only reboot.
+ * A reboot syncs and unmounts its filesystems before the kernel restarts. */
+static int module_reboot_api(void)
+{
+    CURL *curl = curl_easy_init();
+    if (!curl) return -1;
+    curl_easy_setopt(curl, CURLOPT_URL, MODULE_URI("/ISAPI/System/reboot"));
+    curl_easy_setopt(curl, CURLOPT_HTTPAUTH, CURLAUTH_DIGEST);
+    curl_easy_setopt(curl, CURLOPT_USERPWD, AUTH);
+    curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "PUT");
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 8L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    CURLcode rc = curl_easy_perform(curl);
+    long code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    curl_easy_cleanup(curl);
+    printf("shutdown: module reboot -> %s (http %ld)\n",
+           rc == CURLE_OK ? "ok" : curl_easy_strerror(rc), code);
+    fflush(stdout);
+    return (rc == CURLE_OK && code == 200) ? 0 : -1;
+}
+
+static void *shutdown_thread(void *arg)
+{
+    (void)arg;
+    printf("shutdown: begin\n");
+    fflush(stdout);
+
+    /* finish recording and let the MP4 remux complete */
+    if (recording) record_stop();
+    for (int i = 0; i < 300 && mp4_remux_busy; i++) usleep(100 * 1000);
+
+    if (g_mod_pwr_gpio >= 0) {
+        /* graceful module stop: reboot it (sync/unmount), wait for its USB
+         * device to disappear, then cut its 5V through the GPIO+MOS switch */
+        module_reboot_api();
+        int waited = 0;
+        while (module_usb_present() && waited < 250) {
+            usleep(100 * 1000);
+            waited++;
+        }
+        usleep(600 * 1000);
+        module_power_set(0);
+    }
+
+    sync();
+    printf("shutdown: poweroff\n");
+    fflush(stdout);
+    sync();
+    pid_t pid = fork();
+    if (pid == 0) {
+        execl("/usr/bin/systemctl", "systemctl", "--no-block", "poweroff", (char *)NULL);
+        execl("/sbin/poweroff", "poweroff", (char *)NULL);
+        _exit(1);
+    }
+    return NULL;
+}
+
+static void start_shutdown(void)
+{
+    if (shutting_down) return;
+    shutting_down = 1;
+    pthread_t th;
+    if (pthread_create(&th, NULL, shutdown_thread, NULL) == 0) pthread_detach(th);
+    else shutting_down = 0;
 }
 
 /* ---- tiny HTTP server: GET / (listing) and /files/<name> ---- */
@@ -2098,6 +2187,7 @@ static void http_listing(int fd)
         "<div class=btnrow>"
         "<button class=grey onclick=\"window.open('http://'+location.hostname+':8081/','_blank')\">"
         "机芯配置页</button>"
+        "<button class=red onclick=\"if(confirm('确定关机？')){fetch('/shutdown');toast('正在关机…')}\">关机</button>"
         "</div>"
         "<div class=hint>机芯自带预览需 ActiveX 插件，现代浏览器不支持；请看上方画面</div>"
         "<img id=p src='/stream.mjpg'>"
@@ -2440,6 +2530,11 @@ static void *http_thread(void *arg)
                         http_send(fd, "503 Service Unavailable", "text/plain",
                                   (const uint8_t *)"no frame", 8);
                     }
+                } else if (strncmp(path, "/shutdown", 9) == 0) {
+                    http_send(fd, "200 OK", "text/plain", (const uint8_t *)"ok", 2);
+                    printf("shutdown: requested from HTTP\n");
+                    fflush(stdout);
+                    start_shutdown();
                 } else if (strncmp(path, "/clear", 6) == 0) {
                     spot_clear_req = 1;
                     http_send(fd, "200 OK", "text/plain", (const uint8_t *)"ok", 2);
@@ -3817,6 +3912,31 @@ static void on_overlay_click(lv_event_t *e)
     fflush(stdout);
 }
 
+static void on_shutdown_click(lv_event_t *e)
+{
+    (void)e;
+    if (shutting_down) return;
+    if (!shut_armed) {
+        shut_armed = 1;
+        shut_arm_ms = lv_tick_get();
+        if (btn_shutdown) {
+            lv_obj_t *l = lv_obj_get_child(btn_shutdown, 0);
+            if (l) lv_label_set_text(l, "再按一次关机");
+            lv_obj_set_style_bg_color(btn_shutdown, lv_color_hex(0xA31515), 0);
+        }
+        return;
+    }
+    shut_armed = 0;
+    if (btn_shutdown) {
+        lv_obj_t *l = lv_obj_get_child(btn_shutdown, 0);
+        if (l) lv_label_set_text(l, "正在关机…");
+        lv_obj_set_style_bg_color(btn_shutdown, lv_color_hex(0x2A2F35), 0);
+    }
+    printf("shutdown: requested from UI\n");
+    fflush(stdout);
+    start_shutdown();
+}
+
 static void build_page_settings(lv_obj_t *scr)
 {
     page_settings = new_page(scr);
@@ -3866,6 +3986,9 @@ static void build_page_settings(lv_obj_t *scr)
     btn_overlay = mk_btn(page_settings, overlay_on ? "测温叠加 开" : "测温叠加 关",
                          244, 574, 224, 52,
                          overlay_on ? 0x2A6E4F : 0x3A3F45, on_overlay_click, NULL);
+
+    btn_shutdown = mk_btn(page_settings, "关机", 128, 636, 224, 44, 0x3A3F45,
+                          on_shutdown_click, NULL);
 
     mk_txt(page_settings, "4117 手持热像仪", FONT_CN,
            lv_color_hex(0x666666), 12, 700);
@@ -4066,6 +4189,14 @@ static void build_ui(void)
 
 static void update_ui(void)
 {
+    if (shut_armed && !shutting_down && lv_tick_elaps(shut_arm_ms) > 5000) {
+        shut_armed = 0;
+        if (btn_shutdown) {
+            lv_obj_t *l = lv_obj_get_child(btn_shutdown, 0);
+            if (l) lv_label_set_text(l, "关机");
+            lv_obj_set_style_bg_color(btn_shutdown, lv_color_hex(0x3A3F45), 0);
+        }
+    }
     int modal_open = (wifi_modal && !lv_obj_has_flag(wifi_modal, LV_OBJ_FLAG_HIDDEN)) ||
                      (preview_modal && !lv_obj_has_flag(preview_modal, LV_OBJ_FLAG_HIDDEN));
     if (frame_ready) {
@@ -4363,6 +4494,7 @@ int main(void)
     lv_evdev_create(LV_INDEV_TYPE_POINTER, "/dev/input/event1");
 
     config_load();
+    if (g_mod_pwr_gpio >= 0) module_power_set(1);   /* module 5V switch, if wired */
     overlay_load();
     screen_init();
     font_init();
@@ -4370,9 +4502,8 @@ int main(void)
     media_init();
     screen_set(screen_pct);   /* apply the saved level */
 
-    pthread_t tv, tt, tm, th;
+    pthread_t tv, tm, th;
     pthread_create(&tv, NULL, video_thread, NULL);
-    pthread_create(&tt, NULL, temp_thread, NULL);
     pthread_create(&tm, NULL, matrix_thread, NULL);
     pthread_create(&th, NULL, http_thread, NULL);
     pthread_t tp, tp2, tp3;

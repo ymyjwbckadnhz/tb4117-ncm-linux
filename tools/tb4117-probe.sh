@@ -102,9 +102,6 @@ while :; do
     p=$(probe_ping)
     [ "$p" != "$ping_st" ] && { say "ping      $ping_st -> $p"; ping_st=$p; }
 
-    h=$(probe_tcp 80)
-    [ "$h" != "$http_st" ] && { say "http:80   $http_st -> $h"; http_st=$h; }
-
     r=$(probe_tcp 554)
     if [ "$r" != "$rtsp_st" ]; then
         say "rtsp:554  $rtsp_st -> $r"
@@ -114,6 +111,16 @@ while :; do
             rtsp_down_at=0
         fi
     fi
+
+    # Only probe the HTTP port when RTSP is down (to tell "half-reset" from
+    # "module off"). The module closes every HTTP connection, so with RTSP up
+    # an extra probe would just be another short-lived connection.
+    if [ "$r" = "up" ]; then
+        h=up
+    else
+        h=$(probe_tcp 80)
+    fi
+    [ "$h" != "$http_st" ] && { say "http:80   $http_st -> $h"; http_st=$h; }
 
     # half-reset state: the module answers on HTTP but its RTSP server never
     # starts. A short power cut leaves it like this; an ISAPI reboot clears it.
