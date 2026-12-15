@@ -514,6 +514,7 @@ Cookie、Digest、chunked 全部端到端正确。
 | **2 次** | **从未就绪**（半复位） |
 
 **正确做法：断电后等 10~15 秒再上电**，让机芯的储能放完。
+正常冷启动一般 **20~30 秒**就绪，60 秒的阈值留有足够余量。
 
 ### 自动自愈
 
@@ -522,7 +523,7 @@ Cookie、Digest、chunked 全部端到端正确。
 （`PUT /ISAPI/System/reboot`），10 分钟内最多一次。
 
 ```
-stuck: http up but rtsp down for 152s -> rebooting module
+stuck: http up but rtsp down for 61s -> rebooting module
 SELF-HEAL: PUT /ISAPI/System/reboot -> 200
 MODULE READY after 268s board uptime
 ```
