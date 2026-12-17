@@ -592,6 +592,28 @@ keep-alive；Digest 的 nonce 可以在新连接上复用，libcurl 首次 401 �
 
 ---
 
+## 屏幕底部出现顶部内容的横条（偶发）
+
+现象：屏幕最下面固定高 k 行的一条横带，内容是屏幕最顶上的 k 行（整幅画面上移 k 行），
+位置固定、内容随顶部实时变化，重启后可能消失也可能还在；安卓系统同样出现。
+
+原因不是应用绘图，也不是供电：是**面板初始化被跳过**。
+
+- 开机 u-boot 初始化面板并显示 logo；内核用 Rockchip 的 loader protect 接管显示
+  （panel_simple_loader_protect() 直接把 prepared/enabled 置 true），
+  跳过面板 reset 和 panel-init-sequence，随后内核自己的 DSI video 流开始；
+- 面板保留着 u-boot 初始化时的内部行计数相位，若与内核第一帧错开 k 行，画面就固定卷绕 k 行；
+- 应用（以及安卓 SurfaceFlinger）第一次 modeset 时 CRTC 已使能，只是换 framebuffer，
+  不会触发 panel prepare，因此错位一直保留到面板下一次真正初始化。
+
+修复：应用启动时、LVGL 打开 /dev/dri/card0 之前做一次 CRTC off/on，强制内核走
+panel_simple_unprepare() → panel_simple_prepare()（真正的复位 + 初始化序列）。
+每次开机做一次，成功后写 /run/tb4117-panel-reinit.done。代码在
+main.c: panel_reinit_once()；手动工具：	ools/panel_reinit.c
+（先 systemctl stop tb4117.gui.service，运行后再启动）。
+
+---
+
 ## 已知限制
 
 | 限制 | 说明 |

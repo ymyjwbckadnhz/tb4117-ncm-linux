@@ -17,6 +17,11 @@
 #include <arpa/inet.h>
 #include <linux/i2c-dev.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+
+#include <drm.h>
+#include <xf86drm.h>
+#include <xf86drmMode.h>
 
 #include <curl/curl.h>
 #include <jpeglib.h>
@@ -4467,8 +4472,129 @@ static uint32_t lv_tick_ms(void)
     return (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
 }
 
+/* ---- one-time panel re-init: fixes the bottom line-wrap at boot -------------
+ * U-Boot initialises the panel and shows the logo; the kernel then takes the
+ * display over with "loader protect" (panel->prepared/enabled are forced true),
+ * so panel_simple_prepare() - the panel reset + init sequence - is skipped.
+ * The panel keeps running with the bootloader state while the kernel's DSI
+ * video stream starts. If the panel's internal line counter ends up out of
+ * phase, the image wraps: the top lines reappear as a fixed strip at the
+ * bottom. A full CRTC off/on cycle makes the kernel unprepare/prepare the
+ * panel for real, which clears the offset.
+ *
+ * Run once per boot, before LVGL opens /dev/dri/card0 (marker in /run).
+ */
+static void panel_reinit_once(void)
+{
+    if (access("/run/tb4117-panel-reinit.done", F_OK) == 0)
+        return;
+
+    int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        fprintf(stderr, "panel reinit: open card0: %s\n", strerror(errno));
+        return;
+    }
+    drmSetMaster(fd);
+
+    drmModeRes *res = drmModeGetResources(fd);
+    drmModeConnector *conn = NULL;
+    if (res) {
+        for (int i = 0; i < res->count_connectors && !conn; i++) {
+            drmModeConnector *c = drmModeGetConnector(fd, res->connectors[i]);
+            if (!c)
+                continue;
+            if (c->connection == DRM_MODE_CONNECTED && c->count_modes > 0)
+                conn = c;
+            else
+                drmModeFreeConnector(c);
+        }
+    }
+    if (!res || !conn) {
+        fprintf(stderr, "panel reinit: no connected connector\n");
+        if (conn) drmModeFreeConnector(conn);
+        if (res) drmModeFreeResources(res);
+        close(fd);
+        return;
+    }
+
+    uint32_t crtc_id = 0;
+    if (conn->encoder_id) {
+        drmModeEncoder *enc = drmModeGetEncoder(fd, conn->encoder_id);
+        if (enc) {
+            crtc_id = enc->crtc_id;
+            drmModeFreeEncoder(enc);
+        }
+    }
+    if (!crtc_id && res->count_crtcs > 0)
+        crtc_id = res->crtcs[0];
+
+    drmModeCrtc *crtc = crtc_id ? drmModeGetCrtc(fd, crtc_id) : NULL;
+    drmModeModeInfo mode;
+    memset(&mode, 0, sizeof(mode));
+    if (crtc && crtc->mode_valid)
+        mode = crtc->mode;
+    else
+        mode = conn->modes[0];
+
+    int ok = 0;
+    struct drm_mode_create_dumb creq;
+    memset(&creq, 0, sizeof(creq));
+    creq.width = mode.hdisplay;
+    creq.height = mode.vdisplay;
+    creq.bpp = 32;
+    if (crtc_id && creq.width && creq.height &&
+        drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq) == 0) {
+        uint32_t fb_id = 0;
+        if (drmModeAddFB(fd, creq.width, creq.height, 24, 32, creq.pitch,
+                         creq.handle, &fb_id) == 0) {
+            struct drm_mode_map_dumb mreq;
+            memset(&mreq, 0, sizeof(mreq));
+            mreq.handle = creq.handle;
+            if (drmIoctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mreq) == 0) {
+                void *map = mmap(NULL, creq.size, PROT_READ | PROT_WRITE,
+                                 MAP_SHARED, fd, mreq.offset);
+                if (map != MAP_FAILED) {
+                    memset(map, 0, creq.size);
+                    munmap(map, creq.size);
+                }
+            }
+            if (drmModeSetCrtc(fd, crtc_id, 0, 0, 0, NULL, 0, NULL) == 0) {
+                usleep(200 * 1000);
+                uint32_t cid = conn->connector_id;
+                if (drmModeSetCrtc(fd, crtc_id, fb_id, 0, 0, &cid, 1, &mode) == 0) {
+                    ok = 1;
+                    usleep(500 * 1000);
+                } else {
+                    fprintf(stderr, "panel reinit: CRTC on: %s\n", strerror(errno));
+                }
+            } else {
+                fprintf(stderr, "panel reinit: CRTC off: %s\n", strerror(errno));
+            }
+        }
+    }
+
+    if (crtc) drmModeFreeCrtc(crtc);
+    drmModeFreeConnector(conn);
+    drmModeFreeResources(res);
+    close(fd);
+
+    if (ok) {
+        FILE *m = fopen("/run/tb4117-panel-reinit.done", "w");
+        if (m) {
+            fputs("ok\n", m);
+            fclose(m);
+        }
+        printf("panel reinit: CRTC off/on done\n");
+    } else {
+        fprintf(stderr, "panel reinit: skipped/failed\n");
+    }
+    fflush(stdout);
+}
+
 int main(void)
 {
+    panel_reinit_once();
+
     printf("tb4117 verify: LVGL %d.%d.%d\n",
            lv_version_major(), lv_version_minor(), lv_version_patch());
     fflush(stdout);
