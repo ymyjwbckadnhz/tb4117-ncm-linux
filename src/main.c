@@ -4472,17 +4472,17 @@ static uint32_t lv_tick_ms(void)
     return (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
 }
 
-/* ---- one-time panel re-init: fixes the bottom line-wrap at boot -------------
- * U-Boot initialises the panel and shows the logo; the kernel then takes the
- * display over with "loader protect" (panel->prepared/enabled are forced true),
- * so panel_simple_prepare() - the panel reset + init sequence - is skipped.
- * The panel keeps running with the bootloader state while the kernel's DSI
- * video stream starts. If the panel's internal line counter ends up out of
- * phase, the image wraps: the top lines reappear as a fixed strip at the
- * bottom. A full CRTC off/on cycle makes the kernel unprepare/prepare the
- * panel for real, which clears the offset.
+/* ---- one-time panel reset at boot -------------------------------------------
+ * The bottom line-wrap turned out to be the ST7701S line-count register: the
+ * vendor panel-init-sequence writes C0=0x63 (800 lines); this panel needs
+ * C0=0x64 (808 lines).  The real fix is the U-Boot overlay in
+ * tools/panel-fix.dts (installed by tools/install_panel_fix.sh), which also
+ * adds the required waits around Sleep In and nRESET.
  *
- * Run once per boot, before LVGL opens /dev/dri/card0 (marker in /run).
+ * This routine is kept as a belt-and-braces measure: once per boot (marker in
+ * /run), before LVGL opens /dev/dri/card0, force a full CRTC off/on so the
+ * kernel really resets and re-initialises the panel with the corrected
+ * sequence instead of inheriting the bootloader state.
  */
 static void panel_reinit_once(void)
 {

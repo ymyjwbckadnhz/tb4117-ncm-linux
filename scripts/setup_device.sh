@@ -159,6 +159,16 @@ sudo systemctl restart systemd-journald 2>/dev/null || true
 bash tools/install_probe.sh >/dev/null 2>&1 || echo "  探针安装失败（不影响主程序）"
 systemctl is-active --quiet tb4117-probe.service && echo "  探针运行中，日志 /var/log/tb4117/probe.log"
 
+# ---------------------------------------------------------------- panel fix
+say "安装屏幕行数修复（U-Boot overlay，重启后生效）"
+if [ -f /boot/ubootEnv.txt ] && [ -f tools/panel-fix.dtbo ]; then
+    bash tools/install_panel_fix.sh >/dev/null 2>&1 \
+        && echo "  面板修复 overlay 已安装并启用（C0=0x64）" \
+        || echo "  面板修复安装失败（不影响主程序；见 README 屏幕底部卷绕一节）"
+else
+    echo "  跳过：没有 /boot/ubootEnv.txt 或 tools/panel-fix.dtbo"
+fi
+
 # ---------------------------------------------------------------- service
 say "安装开机自启服务"
 bash tools/install_service.sh

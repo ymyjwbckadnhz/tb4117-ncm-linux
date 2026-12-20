@@ -592,25 +592,46 @@ keep-alive；Digest 的 nonce 可以在新连接上复用，libcurl 首次 401 �
 
 ---
 
-## 屏幕底部出现顶部内容的横条（偶发）
+## 屏幕底部卷绕顶部内容的横条（已定位）
 
-现象：屏幕最下面固定高 k 行的一条横带，内容是屏幕最顶上的 k 行（整幅画面上移 k 行），
-位置固定、内容随顶部实时变化，重启后可能消失也可能还在；安卓系统同样出现。
+现象：屏幕最下面几条细条显示的是屏幕最顶部的内容（安卓下也一样），位置固定、
+内容随画面实时变化。重启、换稳定电源、软件复位、应用重启都可能仍然存在。
 
-原因不是应用绘图，也不是供电：是**面板初始化被跳过**。
+**根因：ST7701S 行数寄存器 `C0h` 的初始化值差一组。** 官方 DTS 的
+`panel-init-sequence` 写的是 `39 0A 03 C0 63 00`（`0x63` → 800 行），
+这块 480×800 面板实际需要 `C0 = 0x64`（808 行），否则内部行计数会在底部少算，
+把每帧开头几行卷绕显示到底部。
 
-- 开机 u-boot 初始化面板并显示 logo；内核用 Rockchip 的 loader protect 接管显示
-  （panel_simple_loader_protect() 直接把 prepared/enabled 置 true），
-  跳过面板 reset 和 panel-init-sequence，随后内核自己的 DSI video 流开始；
-- 面板保留着 u-boot 初始化时的内部行计数相位，若与内核第一帧错开 k 行，画面就固定卷绕 k 行；
-- 应用（以及安卓 SurfaceFlinger）第一次 modeset 时 CRTC 已使能，只是换 framebuffer，
-  不会触发 panel prepare，因此错位一直保留到面板下一次真正初始化。
+定位依据（泰山派 RK3566 实测）：
 
-修复：应用启动时、LVGL 打开 /dev/dri/card0 之前做一次 CRTC off/on，强制内核走
-panel_simple_unprepare() → panel_simple_prepare()（真正的复位 + 初始化序列）。
-每次开机做一次，成功后写 /run/tb4117-panel-reinit.done。代码在
-main.c: panel_reinit_once()；手动工具：	ools/panel_reinit.c
-（先 systemctl stop tb4117.gui.service，运行后再启动）。
+- 抓 DRM framebuffer 正常，异常只在物理面板；
+- ftrace 证明 CRTC off/on 真实调用了 `panel_simple_unprepare()` →
+  `panel_simple_prepare()`，gpio113/`MIPI_DSI_RESET` 有拉低再拉高，完整初始化
+  序列（41 条、约 978ms）也发出了，但多次复位都不改变卷绕；
+- 给初始化序列末尾追加 `0x28 Display Off`，屏幕确实变黑 → DCS 命令有效；
+- 只把初始化序列第 40 字节 `C0` 从 `0x63` 改成 `0x64`，重启后显示恢复正常。
+
+修复是一份 **U-Boot 动态设备树 overlay**，不改内核/根文件系统：
+
+- 源文件 `tools/panel-fix.dts`，预编译 `tools/panel-fix.dtbo`（1.6.1，`-@`）；
+- 内容：`panel-init-sequence` 仅 `C0=0x63→0x64` 一处改动；顺带加严复位时序——
+  `panel-exit-sequence` 在 Sleep In(`0x10`) 后延时 120ms 再拉 nRESET，
+  `init-delay-ms=150`（释放复位到发初始化）。单独加严时序不能修好卷绕，
+  真正生效的是 `C0=0x64`；
+- 板端安装：`bash tools/install_panel_fix.sh`（把 dtbo 放到
+  `/boot/overlays/tb4117-panel-fix.dtbo`，并在 `/boot/ubootEnv.txt` 里启用
+  `overlays=tb4117-panel-fix.dtbo`，原文件备份为 `ubootEnv.txt.bak-panel`），
+  重启后生效。官方镜像可用；其他系统若不支持 `/boot/overlays` 动态加载，
+  需要把同样的改动合并进自己的 DTB；
+- 检查是否生效：读 `/proc/device-tree/dsi@fe070000/panel@0/panel-init-sequence`
+  （`xxd -p` 或 `od -An -tx1`），应含 `39 0a 03 c0 64 00`；
+  `init-delay-ms` 应为 `150`（`od -An -tu4 --endian=big init-delay-ms`）。
+
+应用 `main.c: panel_reinit_once()` 仍保留：每次开机、LVGL 打开
+`/dev/dri/card0` 前强制一次 CRTC off/on，确保内核真正复位并用自己的（已修正）
+初始化序列重新配置面板，而不是继承 u-boot 留下的状态；成功后写
+`/run/tb4117-panel-reinit.done`。手动工具 `tools/panel_reinit.c`
+（先 `systemctl stop tb4117.gui.service`，运行后再启动）。
 
 ---
 
@@ -647,7 +668,11 @@ linux-app/
 │   ├── install_service.sh 安装 systemd 服务
 │   ├── run_app.sh         前台运行
 │   ├── mp4fix.c           把碎片 MP4 修成普通 MP4（批量修老录像）
-│   └── tb4117-probe.sh    机芯状态看门狗（自愈 + 持久日志）
+│   ├── tb4117-probe.sh    机芯状态看门狗（自愈 + 持久日志）
+│   ├── panel-fix.dts      ST7701S 行数修复 overlay 源（C0=0x64）
+│   ├── panel-fix.dtbo     预编译 overlay（U-Boot 动态加载）
+│   ├── install_panel_fix.sh  板端安装并启用 overlay（重启生效）
+│   └── panel_reinit.c     手动 CRTC off/on 重初始化面板
 ├── docs/                  板子配置、ISAPI 实测、界面截图
 ├── lv_conf.h
 ├── CMakeLists.txt
