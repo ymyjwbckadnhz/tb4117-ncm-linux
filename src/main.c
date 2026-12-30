@@ -55,13 +55,14 @@ static int  cfg_from_file;
 #define AUTH        cfg_auth
 #define RTSP_URL    cfg_rtsp_url
 
-/* Module 5V switch: GPIO0_A5 on the 39P EXP header (Linux gpio 5) driving an
- * external MOS. Disabled by default — the current adapter is wired straight
- * through. Once the MOS is fitted set in device.conf:
- *   mod_pwr_gpio=5
- *   mod_pwr_on=high      (or low, depending on the MOS circuit)
+/* Module 5V switch: GPIO0_A5 on the 39P EXP header (Linux gpio 5) ->
+ * the adapter's NPN + P-MOS high-side switch (GPIO high = module powered).
+ * Enabled by default now that the controlled adapter board is fitted.
+ * Override in device.conf if needed:
+ *   mod_pwr_gpio=5            (-1 disables the module power switch)
+ *   mod_pwr_on=high           (or low, depending on the MOS circuit)
  */
-static int g_mod_pwr_gpio = -1;
+static int g_mod_pwr_gpio = 5;
 static int g_mod_pwr_on_level = 1;
 
 /* build "<module_url><path>" at runtime (the URL is no longer a literal) */
@@ -853,7 +854,12 @@ static int rtsp_open_stream(void)
 {
     AVDictionary *opts = NULL;
     av_dict_set(&opts, "rtsp_transport", "tcp", 0);
-    av_dict_set(&opts, "stimeout", "3000000", 0);      /* microseconds */
+    /* The module now starts later than the app (GPIO-switched 5V), so the
+     * first RTSP connects happen while its TCP/554 is still not accepting.
+     * FFmpeg 5 expects "timeout" (microseconds); "stimeout" was the old
+     * name.  Without this a SYN-SENT connect can stay stuck forever. */
+    av_dict_set(&opts, "timeout", "3000000", 0);
+    av_dict_set(&opts, "stimeout", "3000000", 0);
     av_dict_set(&opts, "max_delay", "500000", 0);
 
     int rc = avformat_open_input(&g_fmt, RTSP_URL, NULL, &opts);

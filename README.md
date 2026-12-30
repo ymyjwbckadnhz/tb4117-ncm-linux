@@ -567,21 +567,21 @@ sudo ./mp4fix ~/linux-app/media/*.mp4
 2. `sync`；
 3. `systemctl --no-block poweroff`，板子正常关机。
 
-模组没有关机 API（网页/ISAPI 只有"重启"），所以模组的软关断需要硬件配合：
-在转接板的模组 5V 线上加一个 MOS，栅极接 **GPIO0_A5**（板子 39P EXP pin 38，
-Linux 全局 gpio 5；当前转接板该脚是 NC）。接好后在 `device.conf` 写：
+模组没有关机 API（网页/ISAPI 只有"重启"），所以模组的软关断由转接板上的
+NPN + P-MOS 高边开关完成，控制信号为 **GPIO0_A5**（板子 39P EXP pin 38，
+经镜像走线到转接板 FPC1 pin2，Linux 全局 gpio 5）。**程序默认启用这个开关**
+（`g_mod_pwr_gpio=5`、高电平开），带电源控制的转接板无需再改配置。
 
-```
-mod_pwr_gpio=5
-mod_pwr_on=high     # 或 low，取决于 MOS 电路
-```
-
-之后：
-
-- 开机时应用把 GPIO 拉到"开"电平，模组才开始上电启动；
+- 内核里 `gpio0` 的 default pinctrl 状态把 GPIO0_A5 配成 `output-high`，
+  GPIO 驱动探测时（这次串口实测是开机后约 6 秒，早于应用约 9.4 秒拉高）
+  就打开机芯电源；它不申请/占用 GPIO，所以应用之后仍可 export 该脚并拉低。
+  补丁见 [`kernel-patches/tspi-rk3566-gpio5-boot.patch`](kernel-patches/tspi-rk3566-gpio5-boot.patch)。
+  未刷此内核补丁时，应用启动后也会把 GPIO 拉高，作为软件兜底。
 - 关机时应用先发 `PUT /ISAPI/System/reboot` 让模组同步/卸载文件系统，
   等 USB 设备消失后拉低 GPIO 切断 5V，再关板子；
-- 未配置 `mod_pwr_gpio`（默认关闭）时只关板子，模组保持现状。
+- 如换成直通（无电源开关）的旧转接板，在 `device.conf` 写 `mod_pwr_gpio=-1`
+  即可关闭软件电源控制（只关板子）。若硬件是低电平开，需同时把 `mod_pwr_on=low`
+  和内核 pinctrl 的 `output-high` 改为 `output-low` 并重新编译。
 
 **为什么不保持长连接**：模组 HTTP 每个响应都是 `Connection: close`，不支持
 keep-alive；Digest 的 nonce 可以在新连接上复用，libcurl 首次 401 后每次请求只开

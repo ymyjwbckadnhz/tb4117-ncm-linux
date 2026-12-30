@@ -1,0 +1,31 @@
+--- a/arch/arm64/boot/dts/rockchip/tspi-rk3566-user-v10-linux.dts
++++ b/arch/arm64/boot/dts/rockchip/tspi-rk3566-user-v10-linux.dts
+@@ -194,3 +194,28 @@
+ 			<0xe6	KEY_0>;
+ 	};
+ };
++
++/*
++ * TB-4117 thermal module power switch (controlled adapter board).
++ * GPIO0_A5 = Linux global gpio 5 -> NPN + P-MOS high-side switch, active high.
++ * Apply output-high as the default pinctrl state of gpio0: this drives the pin
++ * as soon as the Rockchip GPIO driver probes (kernel boot, seconds before
++ * userspace), but does not claim it as a GPIO hog, so the application can
++ * still export gpio5 and pull it low for a clean module power-off.
++ */
++&pinctrl {
++	module_pwr {
++		module_pwr_boot: module-pwr-boot {
++			rockchip,pins = <0 RK_PA5 RK_FUNC_GPIO &module_pwr_boot_cfg>;
++		};
++	};
++
++	module_pwr_boot_cfg: module-pwr-boot-cfg {
++		output-high;
++	};
++};
++
++&gpio0 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&module_pwr_boot>;
++};
