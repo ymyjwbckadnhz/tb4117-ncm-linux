@@ -4481,9 +4481,10 @@ static uint32_t lv_tick_ms(void)
 /* ---- one-time panel reset at boot -------------------------------------------
  * The bottom line-wrap turned out to be the ST7701S line-count register: the
  * vendor panel-init-sequence writes C0=0x63 (800 lines); this panel needs
- * C0=0x64 (808 lines).  The real fix is the U-Boot overlay in
- * tools/panel-fix.dts (installed by tools/install_panel_fix.sh), which also
- * adds the required waits around Sleep In and nRESET.
+ * C0=0x64 (808 lines).  The real fix is compiled directly into the kernel
+ * DTB (tspi-rk3566-dsi-v10.dtsi): C0=0x64, init-delay-ms=150 and the required
+ * 120 ms Sleep In -> reset wait in panel-exit-sequence.  No U-Boot overlay is
+ * used; see kernel-patches/tspi-rk3566-panel-dts.patch.
  *
  * This routine is kept as a belt-and-braces measure: once per boot (marker in
  * /run), before LVGL opens /dev/dri/card0, force a full CRTC off/on so the

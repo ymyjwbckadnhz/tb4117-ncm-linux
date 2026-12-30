@@ -611,21 +611,26 @@ keep-alive；Digest 的 nonce 可以在新连接上复用，libcurl 首次 401 �
 - 给初始化序列末尾追加 `0x28 Display Off`，屏幕确实变黑 → DCS 命令有效；
 - 只把初始化序列第 40 字节 `C0` 从 `0x63` 改成 `0x64`，重启后显示恢复正常。
 
-修复是一份 **U-Boot 动态设备树 overlay**，不改内核/根文件系统：
+修复直接写在内核 DTS 中，重新编译内核后随 `boot.img` 一起加载；
+**不使用 U-Boot 动态 overlay**，也不依赖根文件系统里的 dtbo：
 
-- 源文件 `tools/panel-fix.dts`，预编译 `tools/panel-fix.dtbo`（1.6.1，`-@`）；
-- 内容：`panel-init-sequence` 仅 `C0=0x63→0x64` 一处改动；顺带加严复位时序——
-  `panel-exit-sequence` 在 Sleep In(`0x10`) 后延时 120ms 再拉 nRESET，
-  `init-delay-ms=150`（释放复位到发初始化）。单独加严时序不能修好卷绕，
-  真正生效的是 `C0=0x64`；
-- 板端安装：`bash tools/install_panel_fix.sh`（把 dtbo 放到
-  `/boot/overlays/tb4117-panel-fix.dtbo`，并在 `/boot/ubootEnv.txt` 里启用
-  `overlays=tb4117-panel-fix.dtbo`，原文件备份为 `ubootEnv.txt.bak-panel`），
-  重启后生效。官方镜像可用；其他系统若不支持 `/boot/overlays` 动态加载，
-  需要把同样的改动合并进自己的 DTB；
-- 检查是否生效：读 `/proc/device-tree/dsi@fe070000/panel@0/panel-init-sequence`
-  （`xxd -p` 或 `od -An -tx1`），应含 `39 0a 03 c0 64 00`；
-  `init-delay-ms` 应为 `150`（`od -An -tu4 --endian=big init-delay-ms`）。
+- 文件：`kernel-6.1/arch/arm64/boot/dts/rockchip/tspi-rk3566-dsi-v10.dtsi`，
+  补丁见 [`kernel-patches/tspi-rk3566-panel-dts.patch`](kernel-patches/tspi-rk3566-panel-dts.patch)；
+- 内容：`panel-init-sequence` 中 `C0=0x63→0x64`（808 行）；同时加严复位时序——
+  `panel-exit-sequence` 在 Sleep In(`0x10`) 后延时 120ms 再拉 nRESET
+  （`05 00 01 10` → `05 78 01 10`），`init-delay-ms` 从 `120` 改为 `150`
+  （释放复位到发初始化）。单独加严时序不能修好卷绕，真正修复的是 `C0=0x64`；
+- 构建：在 SDK 里 `./build.sh kernel-6.1`，新 DTB 打进 `boot.img` 后刷入
+  `/dev/mmcblk0p3`（流程和备份见内核补丁 README）；
+- 当前板子已停用 overlay：`/boot/ubootEnv.txt` 的 `overlays=tb4117-panel-fix.dtbo`
+  已注释，`/boot/overlays/` 为空，原 dtbo 移到 `/boot/tb4117-panel-fix.dtbo.disabled`；
+  U-Boot 串口日志会打印 `Dynamic Device Tree Overlay Loader` →
+  `Info: No overlays specified in /boot/ubootEnv.txt`；
+- 检查是否生效：读内核直接提供的
+  `/proc/device-tree/dsi@fe070000/panel@0/panel-init-sequence`，应含
+  `39 0a 03 c0 64 00`；`init-delay-ms` 应为 `150`
+  （`od -An -tu4 --endian=big init-delay-ms`）；`panel-exit-sequence` 应为
+  `05 00 01 28 05 78 01 10`。
 
 应用 `main.c: panel_reinit_once()` 仍保留：每次开机、LVGL 打开
 `/dev/dri/card0` 前强制一次 CRTC off/on，确保内核真正复位并用自己的（已修正）
@@ -669,10 +674,8 @@ linux-app/
 │   ├── run_app.sh         前台运行
 │   ├── mp4fix.c           把碎片 MP4 修成普通 MP4（批量修老录像）
 │   ├── tb4117-probe.sh    机芯状态看门狗（自愈 + 持久日志）
-│   ├── panel-fix.dts      ST7701S 行数修复 overlay 源（C0=0x64）
-│   ├── panel-fix.dtbo     预编译 overlay（U-Boot 动态加载）
-│   ├── install_panel_fix.sh  板端安装并启用 overlay（重启生效）
 │   └── panel_reinit.c     手动 CRTC off/on 重初始化面板
+├── kernel-patches/       内核 DTS 补丁（GPIO5 启动默认高、ST7701S 面板修复）
 ├── docs/                  板子配置、ISAPI 实测、界面截图
 ├── lv_conf.h
 ├── CMakeLists.txt
